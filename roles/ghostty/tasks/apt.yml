@@ -125,19 +125,25 @@
       (Computed suffix was empty)
   when: ghostty_suffix | length == 0
 
-- name: Query latest Ghostty Ubuntu release from GitHub API
+# Not releases/latest: upstream drops old distro versions from new releases (24.04 is gone since 1.4.0),
+# so use the newest release that still has a .deb for this host.
+- name: Query Ghostty Ubuntu releases from GitHub API
   uri:
-    url: "https://api.github.com/repos/{{ ghostty_ubuntu_repo }}/releases/latest"
+    url: "https://api.github.com/repos/{{ ghostty_ubuntu_repo }}/releases?per_page=100"
     return_content: true
     status_code: 200
     headers:
       Accept: "application/vnd.github+json"
-  register: ghostty_release
+  register: ghostty_releases
   check_mode: false  # read-only GET
 
-- name: Select the first Ghostty .deb asset matching the suffix
+- name: Select the newest Ghostty .deb asset matching the suffix
   set_fact:
-    ghostty_deb_url: "{{ (ghostty_release.json.assets
+    ghostty_deb_url: "{{ (ghostty_releases.json
+                          | rejectattr('draft')
+                          | rejectattr('prerelease')
+                          | map(attribute='assets')
+                          | flatten
                           | selectattr('name', 'match', '.*' ~ (ghostty_suffix | regex_escape) ~ '\\.deb$')
                           | map(attribute='browser_download_url')
                           | first) | default('') }}"
@@ -146,7 +152,7 @@
   fail:
     msg: |
       Could not find a matching Ghostty .deb asset for suffix={{ ghostty_suffix }}.
-      Latest release is: {{ ghostty_release.json.tag_name | default('unknown') }}
+      Latest release is: {{ (ghostty_releases.json | first).tag_name | default('unknown') }}
       Repo: {{ ghostty_ubuntu_repo }}
   when: ghostty_deb_url | length == 0
 
