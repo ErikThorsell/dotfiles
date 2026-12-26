@@ -42,6 +42,8 @@
     - role: nix
     - role: ghostty
       tags: [ghostty]
+    - role: display-layout
+      tags: [display-layout]
     # Managed via mise. neovim also pulls in the tools it needs (roles/neovim/meta/main.yml)
     - role: gitui
     - role: kubectl

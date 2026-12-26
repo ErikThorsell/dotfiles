@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply the fixed display layout on login and monitor hotplug
+PartOf=graphical-session.target
+After=cosmic-session.target
+
+[Service]
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/display-layout --watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=cosmic-session.target

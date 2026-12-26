@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Apply a fixed COSMIC display layout, identifying monitors by EDID rather than connector name.
+
+Connector names (DP-1..DP-4, HDMI-A-1) are assigned in whatever order the Thunderbolt tunnels and the
+USB-C dongle come up, so COSMIC's own saved layouts (keyed by connector + make + model, no serial) don't
+reliably match. The kernel's EDID is the ground truth.
+
+  display-layout           apply once
+  display-layout --dry-run print the plan, change nothing
+  display-layout --watch   apply now and again after every DRM hotplug (run by the systemd user unit)
+"""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+# Dell U3225QE in landscape, single stream over Thunderbolt.
+MAIN_SERIAL = "5HD0834"
+# Dell U3225QE in PBP: the top half is fed by the USB-C/HDMI dongle, the bottom half by the daisy chain.
+PBP_SERIAL = "5YQ3B34"
+
+SCALE = "1.50"
+# Logical coordinates at 150%: the 4K is 2560x1440; each rotated half is 1440x1280.
+# hz lists the refresh rates to try, best first; the kernel withholds 120 Hz when the Thunderbolt link is short.
+LAYOUTS = {
+    "weekday": {  # dongle only
+        "top": dict(w=1920, h=2160, hz=[120, 60], transform="rotate90", x=0, y=0),
+    },
+    "weekend": {  # 4K + daisy chain + dongle
+        "main": dict(w=3840, h=2160, hz=[120, 60], transform="normal", x=0, y=544),
+        "top": dict(w=1920, h=2160, hz=[120, 60], transform="rotate90", x=2560, y=0),
+        "bottom": dict(w=1920, h=2160, hz=[120, 60], transform="rotate90", x=2560, y=1280),
+    },
+}
+
+
+def edid_serial(edid):
+    for off in (54, 72, 90, 108):
+        d = edid[off:off + 18]
+        if d[:3] == b"\0\0\0" and d[3] == 0xFF:
+            return d[5:18].decode(errors="ignore").strip()
+    return None
+
+
+def has_hdmi_vsdb(edid):
+    # The HDMI Licensing OUI (00-0C-03, little-endian) only appears in the EDID the monitor serves on HDMI.
+    return b"\x03\x0c\x00" in edid[128:]
+
+
+def detect():
+    roles = {}
+    for path in glob.glob("/sys/class/drm/card*-*"):
+        try:
+            if open(f"{path}/status").read().strip() != "connected":
+                continue
+            edid = open(f"{path}/edid", "rb").read()
+        except OSError:
+            continue
+        if len(edid) < 128:
+            continue
+        name = os.path.basename(path).split("-", 1)[1]
+        serial = edid_serial(edid)
+        if serial == MAIN_SERIAL:
+            roles["main"] = name
+        elif serial == PBP_SERIAL:
+            roles["top" if has_hdmi_vsdb(edid) else "bottom"] = name
+    return roles
+
+
+def notify(msg):
+    print(msg, file=sys.stderr)
+    if shutil.which("gdbus"):
+        subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+             "--object-path", "/org/freedesktop/Notifications", "--method",
+             "org.freedesktop.Notifications.Notify", "display-layout", "0", "video-display",
+             "Display layout", msg, "[]", "{}", "10000"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def split_outputs(kdl):
+    """Split `cosmic-randr list --kdl` into {connector: [lines]}, keeping output order."""
+    blocks, cur = {}, None
+    for line in kdl.splitlines():
+        if line.startswith("output "):
+            cur = line.split('"')[1]
+            blocks[cur] = []
+        if cur is not None:
+            blocks[cur].append(line)
+        if line == "}":
+            cur = None
+    return blocks
+
+
+def configure(lines, spec):
+    """Rewrite one output block to spec. Returns (lines, chosen Hz or None)."""
+    modes = [l.split() for l in lines if l.strip().startswith("mode ")]
+    chosen = None
+    for hz in spec["hz"]:
+        for m in modes:
+            if (int(m[1]), int(m[2])) == (spec["w"], spec["h"]) and abs(int(m[3]) / 1000 - hz) < 0.5:
+                chosen = m[3]
+                break
+        if chosen:
+            break
+    out = []
+    for l in lines:
+        s = l.strip()
+        if l.startswith("output "):
+            l = l.replace("enabled=#false", "enabled=#true")
+        elif s.startswith("position "):
+            l = f"  position {spec['x']} {spec['y']}"
+        elif s.startswith("scale "):
+            l = f"  scale {SCALE}"
+        elif s.startswith("transform "):
+            l = f'  transform "{spec["transform"]}"'
+        out.append(l)
+    return out, (int(chosen) / 1000 if chosen else None)
+
+
+def current_state():
+    kdl = subprocess.run(["cosmic-randr", "list", "--kdl"], capture_output=True, text=True, check=True).stdout
+    return split_outputs(kdl)
+
+
+def apply(dry_run=False):
+    roles = detect()
+    if not roles:
+        print("no known monitors connected; leaving the layout alone")
+        return
+    layout = "weekend" if ("main" in roles or "bottom" in roles) else "weekday"
+    print(f"layout={layout} roles={roles}")
+
+    # cosmic-randr applies each `mode` call as its own configuration, and COSMIC re-packs the layout after
+    # each one, so outputs placed early get pushed around. `kdl` applies every output in one configuration,
+    # but only takes complete output blocks: start from the current listing and rewrite our outputs in it.
+    # `kdl` resets every output to its preferred (60 Hz) mode, so the refresh rate is set afterwards with
+    # `mode`, repeating the geometry `kdl` applied; that changes no output's size, so nothing gets re-packed.
+    blocks = current_state()
+    degraded = []
+    refresh = {}
+    for role, spec in LAYOUTS[layout].items():
+        conn = roles.get(role)
+        if conn not in blocks:
+            degraded.append(f"{role} not detected")
+            continue
+        blocks[conn], hz = configure(blocks[conn], spec)
+        refresh[role] = hz
+        print(f"{role} {conn}: {spec['w']}x{spec['h']}@{hz} {spec['transform']} at {spec['x']},{spec['y']}")
+        if hz is None:
+            degraded.append(f"{role} ({conn}) has no {spec['w']}x{spec['h']} mode")
+        elif abs(hz - spec["hz"][0]) >= 0.5:
+            degraded.append(f"{role} ({conn}) fell back to {hz:.0f} Hz")
+    kdl = "\n".join(l for b in blocks.values() for l in b) + "\n"
+    if dry_run:
+        print(kdl)
+        return
+
+    r = subprocess.run(["cosmic-randr", "kdl"], input=kdl, capture_output=True, text=True)
+    if r.returncode != 0:
+        degraded.append(f"cosmic-randr kdl failed: {r.stderr.strip()}")
+    else:
+        # kdl exits 0 even when it ignores its input, so check the positions actually took
+        after = current_state()
+        for role, spec in LAYOUTS[layout].items():
+            conn = roles.get(role)
+            want = f"  position {spec['x']} {spec['y']}"
+            if conn in after and want not in after[conn]:
+                degraded.append(f"{role} ({conn}) did not land at {spec['x']},{spec['y']}")
+        for role, hz in refresh.items():
+            if hz is None:
+                continue
+            spec = LAYOUTS[layout][role]
+            r = subprocess.run(
+                ["cosmic-randr", "mode", roles[role], str(spec["w"]), str(spec["h"]), "--refresh", str(hz),
+                 "--scale", SCALE, "--transform", spec["transform"],
+                 "--pos-x", str(spec["x"]), "--pos-y", str(spec["y"])],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                degraded.append(f"{role} ({roles[role]}) refused {hz} Hz: {r.stderr.strip()}")
+    if degraded:
+        notify("; ".join(degraded) + ". Replug the Thunderbolt cable to retry.")
+    else:
+        print("applied")
+
+
+def watch():
+    apply()
+    mon = subprocess.Popen(["udevadm", "monitor", "--kernel", "--subsystem-match=drm"],
+                           stdout=subprocess.PIPE, text=True)
+    pending = None
+    os.set_blocking(mon.stdout.fileno(), False)
+    while True:
+        line = mon.stdout.readline()
+        if line:
+            if "change" in line:
+                pending = time.monotonic()
+            continue
+        # Tunnels and the PBP halves come up over a few seconds; act once things settle.
+        if pending and time.monotonic() - pending > 4:
+            pending = None
+            apply()
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    if "--watch" in sys.argv:
+        watch()
+    else:
+        apply(dry_run="--dry-run" in sys.argv)

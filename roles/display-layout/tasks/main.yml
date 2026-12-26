@@ -1,0 +1,12 @@
+---
+# The script drives COSMIC through cosmic-randr, so only COSMIC desktops get it. It only touches monitors
+# whose serials it knows, so it is safe on any COSMIC machine.
+- name: Check for cosmic-randr
+  command: which cosmic-randr
+  register: display_layout_cosmic_randr
+  changed_when: false
+  failed_when: false
+  check_mode: false  # read-only; lets --check report the tasks below
+
+- include_tasks: cosmic.yml
+  when: display_layout_cosmic_randr.rc == 0

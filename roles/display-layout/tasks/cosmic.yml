@@ -1,0 +1,33 @@
+---
+- name: Ensure ~/.local/bin and the systemd user unit directory exist
+  file:
+    path: "{{ ansible_facts['env']['HOME'] }}/{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - .local/bin
+    - .config/systemd/user
+
+- name: Symlink the display-layout script
+  file:
+    src:  "{{ role_path }}/files/display-layout"
+    dest: "{{ ansible_facts['env']['HOME'] }}/.local/bin/display-layout"
+    state: link
+    force: yes
+  notify: Restart display-layout
+
+- name: Symlink the display-layout user unit
+  file:
+    src:  "{{ role_path }}/files/display-layout.service"
+    dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/display-layout.service"
+    state: link
+    force: yes
+  notify: Restart display-layout
+
+- name: Enable and start display-layout
+  systemd:
+    name: display-layout.service
+    scope: user
+    enabled: true
+    state: started
+    daemon_reload: true

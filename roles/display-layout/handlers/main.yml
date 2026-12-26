@@ -1,0 +1,8 @@
+---
+# The script's edits arrive through the symlink, so a restart (which reapplies the layout) picks them up
+- name: Restart display-layout
+  systemd:
+    name: display-layout.service
+    scope: user
+    state: restarted
+    daemon_reload: true
